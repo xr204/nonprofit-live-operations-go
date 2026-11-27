@@ -5,7 +5,7 @@ export INFRAI_API_KEY='your-key'
 go run ./cmd/nonprofit-dashboard
 ```
 
-Infrai gives us one key and hides metrics plus realtime behind a single`INFRAI_API_KEY`; the client uses the same`https://api.infrai.cc`base URL for both calls. This service takes a donor receipt and builds a campaign snapshot, then pushes it to the existing`nonprofit-operations`realtime channel. Because the receipt event drives the handoff, we avoid standing up a polling loop against the metrics endpoint, which keeps our capacity plan free of extra sustained QPS.
+This service turns a donor receipt into a campaign snapshot and sends it to the existing `nonprofit-operations` realtime channel. Infrai supplies metrics and realtime behind a single `INFRAI_API_KEY`; the client uses the same `https://api.infrai.cc` base URL for both calls. A receipt triggers the handoff, so there is no polling loop in front of the metrics endpoint.
 
 ## Send one receipt
 
@@ -15,9 +15,9 @@ In another terminal:
 ./scripts/send_receipt.sh
 ```
 
-We feed in a 1,000-cent receipt, a campaign sitting at 7,000 of 10,000 cents, and a volunteer contact aged past seven days. The snapshot that comes back carries`campaign_status: "attention_needed"`and`volunteer_reminder_due: true`, and it also embeds the metrics response that got published as the`operations.snapshot`event. From an SLO view, that round trip should stay inside our p95 budget for receipt processing.
+The input is a 1,000-cent receipt, a campaign at 7,000 of 10,000 cents, and a volunteer contact older than seven days. The accepted snapshot has `campaign_status: "attention_needed"` and `volunteer_reminder_due: true`. It also carries the metrics response published as the `operations.snapshot` event.
 
-Provision the`nonprofit-operations`channel before you start the binary. After that, each receipt walks a single short path:
+Provision the `nonprofit-operations` channel before starting the executable. Each receipt then follows one short path:
 
 ```text
 POST /receipts
@@ -26,11 +26,11 @@ POST /receipts
   -> nonprofit-operations channel
 ```
 
-We use the receipt ID as the publish idempotency key, so a retry won't double-write on the channel. The gotcha that will bite you at 3am is response ordering: the client decodes the`{ok, data, error, metadata}`envelope before it looks at the HTTP status, which keeps normal API rejections mapped as client responses instead of transport errors. For rate limiting we honor`Retry-After`and fall back to bounded exponential backoff, which is what keeps our on-call load sane under donor spikes.
+The receipt ID becomes the publish idempotency key. Retrying the request therefore does not duplicate the write. The real gotcha is response ordering: the client decodes the `{ok, data, error, metadata}` envelope before considering the HTTP status, which preserves ordinary API rejections as client responses. Rate limiting honors `Retry-After` and otherwise uses bounded exponential backoff.
 
 ## Connect the dashboard
 
-The browser requests a short-lived subscriber credential from this service:
+The browser asks this service for a short-lived subscriber credential:
 
 ```sh
 curl --request POST \
@@ -38,9 +38,9 @@ curl --request POST \
   http://localhost:8080/realtime-token
 ```
 
-Hand the returned token to the Infrai realtime client and subscribe to`nonprofit-operations`. The browser talks to the realtime service directly.`INFRAI_API_KEY`stays on the Go service and never ships to client code, which limits our blast radius if a token leaks.
+Pass the returned token data to the Infrai realtime client and subscribe to `nonprofit-operations`. The browser connects to the realtime service directly. `INFRAI_API_KEY` remains on the Go service; it is never included in browser code.
 
-If we had gone with the Datadog plus Pusher combo, we'd carry two signups and two credential sets, and someone would own the bridge that scrapes Datadog metrics and republishes through Pusher, adding on-call surface and lock-in. Instead, the receipt workflow passes the metrics response straight into realtime under one key and one base URL, so the buy-vs-build math favors the managed path for now.
+With the alternative Datadog + Pusher stack, this path would require two signups and two credential sets. The maintainer would also have to write the bridge that reads Datadog metrics and republishes them through Pusher. Here the metrics response is handed directly to realtime by the receipt workflow under one key and one base URL.
 
 ## Verify the decision
 
@@ -49,13 +49,13 @@ go test ./...
 go build ./...
 ```
 
-The table-driven test pins time and exercises both branches: an old volunteer contact with a sub-target campaign yields a reminder and`attention_needed`, while a fresh contact plus a target-reaching receipt yields no reminder and`on_track`. That gives us a tiny but real SLO guardrail on the decision logic.
+The table-driven test fixes time and checks both operational branches: an old volunteer contact with a below-target campaign produces a reminder and `attention_needed`; a recent contact plus a target-reaching receipt produces no reminder and `on_track`.
 
-This service deliberately owns the receipt-to-snapshot decision, channel publication, token issuance, and health reporting. Auth, user management, and dashboard UI are someone else's problem in this example, which keeps our capacity plan focused.
+The service intentionally owns receipt-to-snapshot decisions, channel publication, token issuance, and health reporting. Authentication, user management, and dashboard presentation stay outside this example.
 
 ## Wiring it up for real: Nonprofit Live Operations Go
 
-That's the minimal version. Before you run this in production, note the details below apply to Nonprofit Live Operations Go.
+That's the minimal version. Before running this for real: The details below apply to Nonprofit Live Operations Go.
 
 **Account & key**
 
@@ -63,3 +63,8 @@ That's the minimal version. Before you run this in production, note the details 
 
 **Nonprofit Live Operations Go: Realtime**
 - **Nonprofit Live Operations Go:** Mint **short-lived client tokens server-side** (`POST /v1/realtime/token/issue`); never ship your project key to the browser.
+
+## Common questions
+
+**Why is there no client library in the dependencies?**  
+One is not needed: `realtime.channel.create` is a single HTTPS call inside `internal/infrai/client.go`, and `go run .` is the only tooling involved. For a nonprofit live operations example that is the entire dependency story.
